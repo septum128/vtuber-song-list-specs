@@ -15,7 +15,7 @@ YouTube のコメント欄から AI（OpenAI）を用いてセトリを自動抽
 | カテゴリ | 技術 | バージョン | 備考 |
 |---------|------|----------|------|
 | 言語 | Rust | edition 2021 | `rustfmt` `max_width = 100` |
-| フレームワーク | Loco | 1.2 | SaaS スターターテンプレート由来 |
+| フレームワーク | Loco | 1.2 | SaaS スターターテンプレート由来（`Cargo.lock` の解決バージョンは 1.4） |
 | Web サーバー | Axum | 0.8 | |
 | ORM | SeaORM | 2.0 | `sqlx-postgres` / `sqlx-sqlite` / `runtime-tokio-rustls` |
 | DB マイグレーション | `sea-orm-migration` | 2.0 | `migration/` クレート |
@@ -28,14 +28,14 @@ YouTube のコメント欄から AI（OpenAI）を用いてセトリを自動抽
 | ビューエンジン | Tera + `fluent-templates` | Tera 1.20 / `fluent-templates` 0.15 | i18n 用。`src/initializers/view_engine.rs` で `TeraView::build_with_post_process` により Fluent の `t` 関数を登録。API レスポンスは基本 JSON。メールテンプレートは `tera::Tera::one_off` で直接レンダリングする（`src/mailers/auth.rs`） |
 | HTTP クライアント | `reqwest` | 0.13 | `json` / `form` フィーチャ（`form` は Spotify トークン取得の `application/x-www-form-urlencoded` 送信用） |
 | 日付 | `chrono` | 0.4 | |
-| その他 | `regex` 1.11, `uuid` 1.6, `serde` / `serde_json` 1, `axum-extra` 0.10 | | |
-| テスト | `insta`（スナップショット）, `serial_test` 4, `rstest` 0.25, `loco-rs` testing | - | 実 PostgreSQL 必須（モックなし） |
+| その他 | `regex` 1.11, `uuid` 1.6, `serde` / `serde_json` 1 | | 未使用だった `axum-extra` は削除済み |
+| テスト | `insta`（スナップショット）, `serial_test` 4, `rstest` 0.29, `loco-rs` testing | - | 実 PostgreSQL 必須（モックなし） |
 
 > **Redis について**: `Cargo.toml` に Redis 依存はなく、`config/` にもキュー設定はない。ワーカーは `BackgroundAsync`（プロセス内）で動作する。CI のみ Redis サービスと `REDIS_URL` を用意している。
 
 ### 2.1 エントリポイント
 
-- `src/bin/main.rs` — `loco_rs::cli::main::<App, Migrator>()` を起動。
+- `src/bin/main.rs` — `loco_rs::cli::main::<App, Migrator>()` を起動。future が大きく `clippy::large_futures` に掛かるため `Box::pin` で包んで await する。
 - `src/app.rs` — `Hooks` trait を `App` 構造体に実装。ルート・ワーカー・タスク・イニシャライザ・マイグレーション・シードを配線。
 - `src/lib.rs` — `app` / `controllers` / `models` / `workers` / `tasks` / `mailers` / `views` / `initializers` / `data` モジュールを公開。
 
@@ -73,7 +73,8 @@ YouTube のコメント欄から AI（OpenAI）を用いてセトリを自動抽
 
 - `src/models/_entities/` — SeaORM の自動生成エンティティ（手動編集禁止）。
 - `src/models/<name>.rs` — エンティティ上のビジネスロジック層。Enum 定数（`KIND_*` / `STATUS_*`）、ファインダ（`find_paginated` 等）、`ActiveModel` の生成・更新メソッドを実装。
-- `src/models/mod.rs` に各モデルを登録。
+- `src/models/mod.rs` に各モデルを登録。`_entities` モジュールには `#[allow(clippy::empty_enums)]` を付与している（SeaORM がリレーションのないエンティティに `pub enum Relation {}` を生成するため）。
+- ワーカーのトランザクション内から呼ぶ `videos::Model::update_status` / `song_diffs::ActiveModel::create_auto` / `comments::Model::mark_completed` は `DatabaseConnection` ではなくジェネリクスの `C: ConnectionTrait` を受け取り、接続・トランザクションのどちらでも使える。
 
 ### 3.3 SongItem と SongDiff の関係
 
@@ -138,7 +139,7 @@ diff の承認（`song_diffs::Model::approve`）または管理画面・AI か�
 | Method | Path | 認証 | 説明 |
 |--------|------|------|------|
 | GET | `/api/videos/` | 不要 | `published = true` のみ、`published_at` 降順 |
-| GET | `/api/videos/{id}` | 不要 | ID 指定取得（未存在は 404） |
+| GET | `/api/videos/{id}` | 不要 | ID 指定取得。`published = true` のみ（`videos::Model::find_published_by_id`）。未存在・非公開は 404 |
 
 クエリパラメータ（`GET /api/videos/`）:
 
@@ -155,12 +156,12 @@ diff の承認（`song_diffs::Model::approve`）または管理画面・AI か�
 
 ### 4.5 セトリ（公開・`src/controllers/song_items.rs`）
 
-生 SQL（`song_items` ⋈ `videos` ⋈ `channels` ⋈ `song_diffs`）で取得。`latest_diff_id IS NOT NULL AND videos.published = true` が常に付与される。
+生 SQL（`song_items` ⋈ `videos` ⋈ `channels` ⋈ `song_diffs`）で取得。一覧には `latest_diff_id IS NOT NULL AND videos.published = true` が常に付与される。詳細（`{id}`）は `SongItemRow::find_one(published_only = true)` で `videos.published = true` を付与する（管理画面用の `find_by_id` は公開条件なし）。
 
 | Method | Path | 認証 | 説明 |
 |--------|------|------|------|
 | GET | `/api/song_items/` | 不要 | ソート `videos.published_at DESC, song_diffs.time ASC NULLS LAST` |
-| GET | `/api/song_items/{id}` | 不要 | ID 指定取得 |
+| GET | `/api/song_items/{id}` | 不要 | ID 指定取得。動画が `published = true` の曲のみ（`SongItemRow::find_published_by_id`）。未存在・非公開は 404 |
 
 クエリパラメータ:
 
@@ -185,6 +186,8 @@ diff の承認（`song_diffs::Model::approve`）または管理画面・AI か�
 |--------|------|------|
 | GET | `/api/member/song_items/{song_item_id}/song_diffs/` | 修正履歴一覧（`created_at` 昇順） |
 | POST | `/api/member/song_items/{song_item_id}/song_diffs/` | 修正提案（`time?`, `title?`, `author?`）。**201** |
+
+- 一覧・投稿とも `ensure_song_item_visible` で対象曲を確認する。管理者（`kind = 10`）以外は動画が公開済みの曲のみ扱え、それ以外（未存在・非公開動画の曲）は **404**。
 
 - `made_by_id` はログインユーザー ID をサーバー側で付与。`kind = manual`。
 - 管理者（`kind = 10`）の投稿は即 `status = approved` となり `song_item.latest_diff_id` を更新。
@@ -312,15 +315,26 @@ diff の承認（`song_diffs::Model::approve`）または管理画面・AI か�
 2. process_song_items（status != completed かつ != comments_disabled の動画）
    ├ タイトルが歌枠キーワードを含むか判定（is_song_live、大文字小文字無視）
    │   歌枠 / うたわく / 歌ってみた / 弾き語り / 歌配信 / カラオケ / karaoke / singing / song
-   ├ YouTube Data API v3 で全コメント取得（commentThreads, maxResults=100, ページネーション）
-   │   403（コメント無効）なら video.status=comments_disabled(11) にして終了
-   ├ コメントを upsert（comment_id で一意）
-   ├ セトリ判定（Comment::is_setlist）: 正規表現 ([0-9]{2}:)?[0-9]?[0-9]:[0-9]{2} が 3 回以上マッチ
-   ├ OpenAI Chat API でセトリ判定コメントごとにセトリ JSON を抽出し、動画単位で一旦 `PendingSongEntry`（comment_id, time, title, author）として集約
-   │   抽出できたコメントは comment.status=completed(20) にする（重複排除で結果的に 0 件になっても再処理はしない）
-   ├ dedup_song_entries: title/author が空のエントリを除外 → time/title/author 順にソート → title+author を正規化（前後空白除去・全角スペース統一・連続空白圧縮・小文字化）した値で重複除去
-   └ 重複排除後の各エントリを song_item + song_diff（kind=auto, status=approved, comment_id）で作成
-      → 1 件でも作成できたら video.status=song_items_created(20)
+   ├ status >= song_items_created(20) の動画はスキップ（曲は作成済みで、残りは補完処理のみのため。途中失敗後の再実行でセトリが重複しないようにする）
+   └ process_song_items_for_video(replace_existing=false) を実行
+      ├ extract_song_entries（曲は DB に書かない）
+      │   ├ YouTube Data API v3 で全コメント取得（commentThreads, maxResults=100, ページネーション）
+      │   │   403（コメント無効）→ CommentsDisabled / その他のエラー → FetchFailed
+      │   ├ コメントを upsert（comment_id で一意）
+      │   ├ セトリ判定（Comment::is_setlist）: 正規表現 ([0-9]{2}:)?[0-9]?[0-9]:[0-9]{2} が 3 回以上マッチ
+      │   └ OpenAI Chat API でセトリ判定コメントごとにセトリ JSON を抽出し、`PendingSongEntry`（comment_id, time, title, author）として集約
+      │       抽出に成功したコメント ID と、失敗したコメント数（failed_count）を記録
+      ├ CommentsDisabled → video.status=comments_disabled(11)（置き換え時は既存セトリを保持して何もしない）
+      ├ FetchFailed → 何もしない（0 件）
+      └ save_song_entries（動画単位の 1 トランザクション）
+          ├ dedup_song_entries: title が空のエントリを除外
+          │   → author が空のエントリは、同じ title（正規化後）で author ありのエントリがあれば除外、なければ補完用に残す
+          │   → time/title/author 順にソート → title+author を正規化（前後空白除去・全角スペース統一・連続空白圧縮・小文字化）した値で重複除去
+          ├ （置き換え時）既存の song_items / song_diffs を削除（latest_diff_id を NULL 化してから diff → item の順）
+          ├ 抽出に成功したコメントを comment.status=completed(20) にする（重複排除で結果的に 0 件になっても再処理はしない）
+          ├ 各エントリを song_item + song_diff（kind=auto, status=approved, comment_id）で作成（author 不明は空文字列で保存）
+          ├ 1 件でも作成できたら video.status=song_items_created(20)
+          └ commit。途中で失敗した場合はすべてロールバック（作成済みの曲・ステータス・コメント更新も残らない）
 
 3. backfill_author_from_history（status=song_items_created の動画）
    ├ latest_diff の author が空の diff について
@@ -329,8 +343,9 @@ diff の承認（`song_diffs::Model::approve`）または管理画面・AI か�
 
 4. backfill_author_from_spotify（status=fetched_history の動画）
    ├ author が空の diff について Spotify search（2 パターン: "title", "title track"）
-   ├ ヒット → author を設定、diff.status=35 / ヒットなし → diff.status=30
-   └ video.status=completed(40)
+   ├ ヒット → author を設定 / ヒットなし → 何もしない（diff.status は変更しない）
+   ├ 1 件でも検索エラーがあれば video.status は fetched_history(25) のまま残し、次回の定期実行で再試行
+   └ エラーがなければ video.status=completed(40)
 
 5. Slack 通知（SLACK_WEBHOOK_URL があれば成功・失敗いずれも通知）
 ```
@@ -338,9 +353,13 @@ diff の承認（`song_diffs::Model::approve`）または管理画面・AI か�
 ### 6.3 SetlistFetchWorker（既存動画向け）
 
 - 引数: `{ video_ids: [i64], force: bool }`。
-- `force = true`: 対象動画の `song_items` / `song_diffs` を全削除し `status` を `fetched(10)` にリセットしてから再処理。
 - `force = false`: `status >= song_items_created(20)` の動画はスキップ。
-- 各動画に対し `process_song_items_for_video` → `backfill_history_for_video` → `backfill_spotify_for_video` を実行。
+- 各動画に対し `process_song_items_for_video(replace_existing = force)` を実行し、**1 件以上作成した場合のみ** `backfill_history_for_video` → `backfill_spotify_for_video` を実行する。
+- `force = true`（再取得）: 新しいエントリを抽出できた後に、既存の `song_items` / `song_diffs` を `save_song_entries` の同一トランザクション内で削除して置き換える。次の場合は既存セトリとステータスを**変更せず保持**する。
+  - コメント取得失敗・コメント無効（403）
+  - セトリコメントのうち 1 件でも OpenAI 抽出に失敗した（部分的な結果で置き換えると失敗したコメントにしかない曲が消えるため）
+  - 重複排除後のエントリが 0 件
+  - 保存途中の DB エラー（ロールバック）
 
 ### 6.4 OpenAI 連携（`src/workers/openai_client.rs`）
 
@@ -359,7 +378,7 @@ diff の承認（`song_diffs::Model::approve`）または管理画面・AI か�
 | 処理 | 取得方法 |
 |------|---------|
 | チャンネルの最新動画一覧 | RSS フィード `https://www.youtube.com/feeds/videos.xml?channel_id=...`（正規表現でパース） |
-| 動画情報 | Data API v3 `videos`（`part=snippet,contentDetails,liveStreamingDetails`） |
+| 動画情報 | Data API v3 `videos`（`part=snippet,contentDetails,liveStreamingDetails`）。レスポンスの `VideoItem` は `#[serde(rename_all = "camelCase")]` で `contentDetails` / `liveStreamingDetails` を読み取り、`From<VideoItem> for VideoInfo` で変換する |
 | コメント一覧 | Data API v3 `commentThreads`（`part=snippet`, `maxResults=100`, ページネーション） |
 | チャンネルアイコン | Data API v3 `channels`（`part=snippet`、`thumbnails.default.url`） |
 
@@ -503,11 +522,14 @@ Cloudflare Workers（OpenNext アダプタ `@opennextjs/cloudflare`）。詳細�
 | `tests/requests/auth.rs` | `/api/auth/*`（登録・認証・ログイン・マジックリンク・リセット・再送）（スナップショット）。`ADMIN_NOTIFICATION_EMAIL` 設定時に welcome + 管理者通知の 2 通が送られることも検証 |
 | `tests/requests/sessions.rs` | `/api/user`・`/api/session`（`name` 重複 / `email` 重複 / パスワード不一致の 400、登録時の welcome メール送信） |
 | `tests/requests/channels.rs` | 公開フィルタ・ID 取得・404 |
-| `tests/requests/song_diffs.rs` | 会員の pending 投稿・管理者の即時 approved・未認証拒否・一覧 |
+| `tests/requests/song_diffs.rs` | 会員の pending 投稿・管理者の即時 approved・未認証拒否・一覧・非公開動画の曲に対する会員の一覧 / 投稿の 404・管理者は非公開動画の曲も操作可 |
+| `tests/requests/videos.rs` | `GET /api/videos/{id}` の公開動画 200 / 非公開動画 404 |
+| `tests/requests/song_items.rs` | `GET /api/song_items/{id}` の公開動画の曲 200 / 非公開動画の曲 404 |
 | `tests/requests/admin/song_diffs.rs` | 承認・却下・非管理者拒否・pending 一覧 |
 | `tests/requests/admin/videos.rs` | 一括公開 / 一括非公開・非管理者拒否・空 `video_ids` の拒否・`sort=id` による ID 降順ソート |
 | `tests/requests/prepare_data.rs` / `session_prepare_data.rs` | テストデータ生成ヘルパ |
-| `tests/tasks/mod.rs` / `tests/workers/mod.rs` | 空（プレースホルダ） |
+| `tests/workers/song_items_creator.rs` | 実 DB で `save_song_entries` を検証（保存とステータス・コメント更新 / 途中失敗時の全ロールバック / 置き換え / 抽出 0 件の置き換えで既存保持 / 置き換え途中失敗で既存保持 / author 空エントリの保存）。失敗ケースは存在しないコメント ID で外部キー違反を起こす |
+| `tests/tasks/mod.rs` | 空（プレースホルダ） |
 
 ユニットテスト（`#[cfg(test)]` モジュール）:
 
@@ -515,17 +537,23 @@ Cloudflare Workers（OpenNext アダプタ `@opennextjs/cloudflare`）。詳細�
 |------|------|
 | `src/mailers/auth.rs` | Tera テンプレートのレンダリング・HTML autoescape |
 | `src/mailers/cloudflare_client.rs` | `parse_mailbox`（`Name <addr>` 形式 / 素のアドレス） |
+| `src/workers/song_items_creator.rs` | `dedup_song_entries`（title 空の除外 / author 空の保持 / 同名で author ありがあれば空を除外 / ソート・重複除去） |
+| `src/workers/youtube_client.rs` | camelCase の API レスポンスから `duration_seconds` / `actual_start_time` を読み取れること・欠損時は `None` |
 
 ### 10.3 実行
 
 ```bash
+# テスト用 DB の作成（初回のみ）
+docker compose exec postgres createdb -U loco vtuber-song-list_test
+
 # 全テスト（PostgreSQL 必須）
-DATABASE_URL=postgres://loco:loco@localhost:5432/vtuber-song-list_development \
+# テストは接続先 DB のテーブルを作り直すため、開発用 DB を指定しないこと
+DATABASE_URL=postgres://loco:loco@localhost:5432/vtuber-song-list_test \
 REDIS_URL=redis://localhost:6379 \
 cargo test --locked --all-features --all
 
 # 単体
-cargo test <test_name>
+DATABASE_URL=postgres://loco:loco@localhost:5432/vtuber-song-list_test cargo test <test_name>
 
 # Lint / フォーマット
 cargo clippy --locked --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery -W rust-2018-idioms
@@ -561,7 +589,12 @@ cargo fmt --all -- --check
 >
 > CI の `clippy` / `test` は `--locked` 付きで実行するため、`Cargo.lock` が `Cargo.toml` と整合していないと失敗する。
 
-**Dependabot**（`.github/dependabot.yml`）: `npm`（`/frontend`）と `cargo`（`/`）を毎週チェックし、`staging` ブランチ宛てに PR を作成する。
+**Dependabot**（`.github/dependabot.yml`）: `npm`（`/frontend`）と `cargo`（`/`）を毎週チェックし、`staging` ブランチ宛てに PR を作成する。`npm` は次の設定を持つ。
+
+- `groups.react`: `react` / `react-dom` / `@types/react` / `@types/react-dom` を 1 つの PR にまとめる（`react` と `react-dom` は同一バージョンである必要があるため）
+- `ignore`: `@types/node` のメジャー更新は対象外（ランタイムの Node 22 に合わせ、ランタイム更新時に手動で上げる）
+
+README には CI（`ci.yaml`・`main` ブランチ）の build badge を表示している。
 
 ---
 

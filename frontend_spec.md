@@ -11,7 +11,7 @@ frontend/
 │   │   ├── Common/        # Alert / Footer / Head / Loading / Modal
 │   │   ├── Navbar/        # ナビゲーション（Navbar.tsx + .module.scss）
 │   │   ├── SongLists/     # 曲・動画・チャンネル・修正関連の表示コンポーネント
-│   │   └── __tests__/     # Pagination / SongDiffList のテスト
+│   │   └── __tests__/     # Pagination / SongDiffList / SongItemList / SongTitleCell / VideoList のテスト
 │   ├── containers/        # ページ固有のロジックを持つコンテナ
 │   │   ├── Admin/         # 管理画面（チャンネル / 動画 / セトリ / 修正承認 / 各種フォーム）
 │   │   ├── Channels/      # チャンネル一覧・詳細
@@ -41,19 +41,23 @@ frontend/
 
 | カテゴリ | ライブラリ | `package.json` の指定 |
 |---|---|---|
-| フレームワーク | Next.js（Pages Router） | `^16.4.2` |
-| UI | React / React DOM | `^19.0.0` |
-| 言語 | TypeScript | `^5.7.0` |
-| データフェッチ | SWR | `^2.3.0` |
-| フォーム | React Hook Form | `^7.54.0` |
-| CSS フレームワーク | Bootstrap（SCSS 直接インポート） | `^5.3.8` |
-| CSS-in-JS | styled-components | `^6.1.19` |
-| SCSS | sass | `^1.85.0` |
-| 日付 | date-fns | `^4.1.0` |
-| テスト | Jest / Testing Library | `jest ^29.7.0` / `@testing-library/react ^16.3.0` |
-| デプロイアダプタ | `@opennextjs/cloudflare` | `^1.20.13` |
-| Cloudflare CLI | wrangler | `^4.151.3` |
+| フレームワーク | Next.js（Pages Router） | `^16.5.3` |
+| UI | React / React DOM | `^19.3.1` |
+| 言語 | TypeScript | `^6.0.3` |
+| データフェッチ | SWR | `^2.5.1` |
+| フォーム | React Hook Form | `^7.93.0` |
+| CSS フレームワーク | Bootstrap（SCSS 直接インポート） | `^5.3.9` |
+| CSS-in-JS | styled-components | `^6.7.0` |
+| SCSS | sass | `^1.109.0` |
+| 日付 | date-fns | `^4.4.0` |
+| テスト | Jest / Testing Library | `jest ^30.5.2`（`jest-environment-jsdom ^30.5.2`）/ `@testing-library/react ^16.3.3` / `@testing-library/dom ^10.4.2` / `@testing-library/jest-dom ^8.0.0` / `@testing-library/user-event ^14.6.14` |
+| 型定義 | `@types/node` / `@types/react` / `@types/react-dom` | `^22.20.7` / `^19.3.4` / `^19.3.0` |
+| Lint | ESLint / eslint-config-next | `^9.0.0` / `^16.5.3`（`@typescript-eslint/*` の直接依存は削除済み） |
+| デプロイアダプタ | `@opennextjs/cloudflare` | `^1.20.20`（Next.js 16.5 対応に 1.20.20 以上が必要。`fix_spec.md` の `fix/issue-305` 参照） |
+| Cloudflare CLI | wrangler | `^4.177.0` |
 | パッケージマネージャ | pnpm | `pnpm@10.32.1`（`packageManager`） |
+
+**`pnpm.overrides`**: 脆弱性のある間接依存を修正版に引き上げるため、`browserslist` / `baseline-browser-mapping` / `@humanfs/node` / `sharp` / `postcss` / `proxy-addr` / `glob`（10.2〜10.4 系）/ `source-map-js` / `brace-expansion`（1.x / 2.x / 4〜5.x の脆弱範囲）/ `undici`（7.0〜7.30.0）/ `qs`（6.7〜6.16.0）/ `minimatch`（10.x）を上書き指定している（`fix_spec.md` の `fix/issue-209` 参照）。
 
 ---
 
@@ -174,7 +178,13 @@ AuthResponse = { message, user: UserType, token }
 - チャンネル詳細で「曲一覧」（曲名・アーティスト・動画タイトル・日付でフィルタ、YouTube のタイムスタンプ付きリンク）と「動画一覧」（歌枠のみ）をタブ切替。
 - ユーザー登録（`name` / メールアドレス / パスワード）・ログイン。登録フォーム（`containers/User/RegisterForm.tsx`）はメールアドレスを `type="email"` / `autoComplete="email"` の必須項目（255 文字以内）として受け取り、登録後にメールアドレス確認リンク付きのウェルカムメールが送信される。ログインは `name` で行う。
 - ログインユーザーは曲のお気に入り登録（ハートボタン）と、お気に入り一覧ページの閲覧。
-- ログインユーザーは各曲の「修正を提案」モーダルから修正履歴の閲覧と `song_diff` の投稿。
+- ログインユーザーは各曲の「修正を提案」モーダルから修正履歴の閲覧と `song_diff` の投稿（非公開動画の曲は API が 404 を返す）。
+- 曲一覧・動画一覧が空のときも `Pagination` を描画し、2 ページ目以降の空ページから「前へ」で戻れる（`SongItemList` / `VideoList`。1 ページ目が空の場合はページングは表示されない）。
+- **モバイル表示（md ブレークポイント 768px 未満）の曲一覧**:
+  - 「アーティスト」「動画」列を非表示（`d-none d-md-table-cell`）にし、曲名列（`.song-title-cell`）を残り幅いっぱい（`width: 100%; max-width: 0`）に広げて 1 行で省略表示（`text-truncate`）する。
+  - 曲名セルは `SongTitleCell` コンポーネント。モバイルでは曲名がボタンになり、タップすると曲名の全文とアーティストをポップアップ（`role="dialog"`、幅 280px、ビューポート端から 8px 内に収める）で表示する。テーブルの `overflow` コンテナで切れないよう `position: fixed` で配置し、外側のタップ・Esc・スクロール・リサイズで閉じる。デスクトップでは従来どおりテキスト表示。
+  - 「修正を提案」ボタンはモバイルでは📝アイコンのみで表示し、`aria-label` / `title` に「修正を提案」を付与する。列（`.song-edit-cell`）はデスクトップのみ `5rem` 固定、モバイルはボタン幅に合わせて最小（`width: 1%`）。
+  - これらのスタイルは `src/styles/globals.scss` に定義（`media-breakpoint-down(md)` / `media-breakpoint-up(md)`）。
 - ライト / ダークテーマ切替（Navbar のボタン）。
 
 ### 管理者向け（`kind = 10`）
@@ -251,6 +261,9 @@ AuthResponse = { message, user: UserType, token }
 - テストファイル:
   - `src/components/__tests__/Pagination.test.tsx`
   - `src/components/__tests__/SongDiffList.test.tsx`
+  - `src/components/__tests__/SongItemList.test.tsx`（空ページでの「前へ」表示・修正ボタンのテキスト / アイコン表示）
+  - `src/components/__tests__/SongTitleCell.test.tsx`（タップでアーティストをポップアップ表示・再タップ / 外側クリック / Esc で閉じる・未設定時のプレースホルダ）
+  - `src/components/__tests__/VideoList.test.tsx`（空ページでの「前へ」表示）
   - `src/utils/__tests__/api.test.ts`
   - `src/utils/__tests__/storage.test.ts`
   - `src/utils/__tests__/videoExport.test.ts`
