@@ -184,3 +184,134 @@
   - PostgreSQL 以外（SQLite）では何もしない。既に `bigint` の DB では実質 no-op。`down` は何もしない（`integer` に戻すと `i64` のエンティティが壊れるため）
 - エンティティ・モデル・コントローラ・ワーカーの主キー / `latest_diff_id` / パスパラメータ / `video_ids` 等を `i64` に統一し、`i32` ⇔ `i64` の変換（`i64::from` / `as i32` キャスト）を削除
 - 運用上の注意: staging は `auto_migrate: true` のためデプロイ時に自動適用される。`ALTER COLUMN TYPE` はテーブルを書き直す間ロックを取る
+
+---
+
+## fix/issue-209: frontend の脆弱な間接依存が Dependabot アラートで報告される
+
+**症状:** Dependabot アラートで frontend の間接依存（すべて devDependency）`undici` / `qs` / `minimatch` の脆弱性が報告される。`undici` は `miniflare` が 7.29.1 に固定しているため、Dependabot の自動 PR も作られなかった。
+
+**原因:** 直接依存の更新だけでは、固定・範囲指定された間接依存が修正版に上がらなかった。
+
+**修正内容:**
+
+- `frontend/package.json`: `pnpm.overrides` に `undici@>=7.0.0 <7.30.1` → `^7.30.1`、`qs@>=6.7.0 <6.16.1` → `^6.16.1`、`minimatch@>=10.0.0 <11.0.1` → `^11.0.1` を追加（既存の `brace-expansion` と同様、脆弱なバージョン範囲のみを対象にする）。
+- 対象外: `minimatch` 3.x / 9.x（11 系は API 非互換のため上流の対応待ち）、`deepmerge`（修正版未リリース）。
+
+---
+
+## fix/issue-229: 公開用詳細 API で非公開の動画・セトリを取得できる
+
+**症状:** `GET /api/videos/{id}` と `GET /api/song_items/{id}` に ID を指定すると、非公開（`published = false`）の動画・その曲を未認証で取得できる。
+
+**原因:** 公開コントローラの `get_one` が管理画面と共通の `find_by_id` を使っており、`published` を確認していなかった。
+
+**修正内容:**
+
+- `src/models/videos.rs`: `published = true` 条件付きの `find_published_by_id` を追加。
+- `src/models/song_items.rs`: `SongItemRow::find_published_by_id` を追加。既存の `find_by_id`（管理画面 `admin/song_items.rs` でも使用）と共通の内部関数 `find_one(db, id, published_only)` にまとめた。
+- `src/controllers/videos.rs` / `src/controllers/song_items.rs`: `get_one` を公開用の取得関数に切り替え、非公開なら 404。
+- `tests/requests/videos.rs` / `tests/requests/song_items.rs` を追加（公開 → 200、非公開 → 404）。
+
+---
+
+## fix/issue-234: YouTube API の contentDetails / liveStreamingDetails が常に読み取れない
+
+**症状:** 動画取り込み時の「60 秒以下（ショート）の除外」と「ライブの `actualStartTime` を `published_at` に採用する処理」が動いていない。
+
+**原因:** `src/workers/youtube_client.rs` の `VideoItem` に `#[serde(rename_all = "camelCase")]` がなく、API レスポンスの `contentDetails` / `liveStreamingDetails` が常に `None` になっていた。
+
+**修正内容:**
+
+- `src/workers/youtube_client.rs`: `VideoItem` に `#[serde(rename_all = "camelCase")]` を付与。`VideoItem` → `VideoInfo` の変換を `From` 実装に切り出し、camelCase の JSON から値を読めること・欠損時に `None` になることの単体テストを追加。
+- 注意: 修正後に新しく取り込む動画から上記処理が初めて動く。登録済み動画の `published_at` は自動では直らない。
+
+---
+
+## fix/issue-237: セトリ再取得の失敗で既存データが消える / 途中失敗後の再実行で曲が重複する
+
+**症状:**
+
+1. 再取得（`force = true`）で通信障害や抽出 0 件が起きると、既存の曲・修正履歴が消えたままになる。
+2. セトリ作成の途中で失敗した後に再実行すると、同じ曲が重複して登録される。
+
+**原因:**
+
+- `SetlistFetchWorker` が `reset_video_setlist` で既存の `song_items` / `song_diffs` を先に削除してから外部 API を呼んでいた。
+- 曲を 1 件ずつトランザクションなしで保存しており、途中の DB エラーで保存済みの曲が残っていた。
+- `SongItemsCreatorWorker` の Step 2（`find_incomplete`）が曲作成済み（20）・履歴補完済み（25）の動画も再処理していたため、補完処理が失敗すると次回の実行でセトリ全体が再追加されていた。
+
+**修正内容:**
+
+- `src/workers/song_items_creator.rs`: `process_song_items_for_video` に `replace_existing` 引数を追加し、2 段に分割。
+  - `extract_song_entries`: コメント取得・保存と OpenAI による抽出（曲は DB に書かない）。結果は `Extraction`（`CommentsDisabled` / `FetchFailed` / `Extracted`）で返す。
+  - `save_song_entries`: 動画単位の 1 トランザクションで、既存セトリの削除（置き換え時、`delete_video_setlist`）・曲と修正履歴の作成・コメントの処理済み更新・ステータス更新を行う。置き換え時に重複排除後 0 件なら何も変更しない。
+  - 置き換え時は取得失敗・コメント無効でも既存セトリとステータスを保持する。
+  - `SongItemsCreatorWorker` の Step 2 で `status >= STATUS_SONG_ITEMS_CREATED` の動画をスキップ。
+- `src/workers/setlist_fetch_worker.rs`: `reset_video_setlist` を廃止し `process_song_items_for_video(..., args.force)` で置き換える。補完処理の実行条件を「ステータス 20 以上」から「今回 1 件以上作成した」に変更。
+- `src/models/{videos,song_diffs,comments}.rs`: `update_status` / `create_auto` / `mark_completed` を `C: ConnectionTrait` で受け、トランザクション内でも使えるようにした。
+- `tests/workers/song_items_creator.rs` を追加（実 DB で `save_song_entries` の保存・ロールバック・置き換え・既存保持を検証）。
+- 挙動の変化: force の再取得でコメント取得に失敗したとき、これまではステータスが `fetched(10)` に戻っていたが、今後は元のステータスのまま残る。
+
+---
+
+## fix/issue-239: アーティスト不明の曲がセトリから欠落する
+
+**症状:** OpenAI がアーティストを特定できなかった曲がセトリに登録されない。
+
+**原因:** OpenAI には「author が不明な場合は空文字列」と指示しているが、`dedup_song_entries` が author 空のエントリを除外していたため、後続の履歴・Spotify によるアーティスト補完（`author IS NULL OR author = ''` が対象）に届かなかった。
+
+**修正内容:**
+
+- `src/workers/song_items_creator.rs` の `dedup_song_entries`:
+  - title があるエントリは author が空でも残す（保存後に補完処理の対象になる）。
+  - 同じ title（正規化後）で author ありのエントリがある場合、author 空のエントリは重複として除外する（複数の視聴者がセトリを投稿し片方だけ author を書いていた場合の二重登録防止）。
+  - title が空のエントリは従来どおり除外。
+- 単体テストと DB テスト（author 空のエントリが `author = ''` で保存される）を追加。
+
+---
+
+## fix/issue-255: コードレビューで見つかった不具合（セトリ再取得 / 非公開曲の修正履歴 / Spotify 補完 / ページング）
+
+**症状と原因:**
+
+1. **一部の抽出失敗で、再取得時に既存の曲が消える**: 再取得でセトリコメントの一部だけ OpenAI 抽出に失敗した場合でも、成功分だけの部分的な結果で既存セトリを置き換えていた。
+2. **一般会員が非公開動画の曲の修正履歴を取得・投稿できる**: `GET` / `POST /api/member/song_items/{id}/song_diffs` が対象曲の動画の公開状態を確認していなかった。
+3. **Spotify 補完で「承認済み」の状態が壊れる**: 動画用ステータス 30（`STATUS_SPOTIFY_FETCHED`）/ 35（`STATUS_SPOTIFY_COMPLETED`）を `song_diffs.status` に保存していた（`update_diff_status`）。
+4. **Spotify の一時的な失敗が再試行されない**: 検索エラーがあっても動画を `STATUS_COMPLETED` にしていた。
+5. **空の次ページへ進むと「前へ」が消える**: `SongItemList` / `VideoList` が 0 件のとき `Pagination` を描画していなかった。
+
+**修正内容:**
+
+- `src/workers/song_items_creator.rs`:
+  - `extract_song_entries` で抽出に失敗したセトリコメント数（`failed_count`）を数え、置き換え時（`replace_existing = true`）は 1 件でも失敗していれば既存セトリを残す（初回作成時の動作は変更なし）。
+  - `update_diff_status` を削除し、Spotify 補完では author のみ更新する。
+  - Spotify 検索が 1 件でも失敗した動画は `STATUS_COMPLETED` にせず `STATUS_FETCHED_HISTORY` のまま残し、次回の定期実行で再試行する。
+- `src/controllers/member/song_diffs.rs`: `ensure_song_item_visible` を追加。管理者以外は `SongItemRow::find_published_by_id`（`fix/issue-229` で追加）で公開動画の曲か確認し、それ以外は 404。
+- `migration/src/m20261123_000000_restore_spotify_backfilled_diff_status.rs` を追加: `song_diffs.status IN (30, 35)` を `10`（approved）に戻す。補完対象は曲の最新 diff のみで、最新 diff になるのは承認済みのものだけなので元は承認済みと判断できる。`down` は何もしない。
+- `frontend/src/components/SongLists/SongItemList.tsx` / `VideoList.tsx`: 0 件のときも `Pagination` を描画する。
+- テスト: 会員の非公開動画の曲へのアクセスが 404・管理者は従来どおり使えることのリクエストテスト、`SongItemList` / `VideoList` の空ページのテストを追加。#1・#3・#4 は外部 API クライアントを差し替えられないため自動テストなし。
+
+---
+
+## fix/issue-289: loco-rs 1.4.0 で `clippy::large_futures` により CI が失敗する
+
+**症状:** loco-rs 1.4.0 への更新 PR（#276）で CI の Clippy が失敗する。
+
+**原因:** `src/bin/main.rs` の `cli::main::<App, Migrator>()` の future が 16808 bytes になり、`clippy::large_futures` に該当した。
+
+**修正内容:**
+
+- `src/bin/main.rs`: `Box::pin(cli::main::<App, Migrator>()).await` としてヒープに置く（動作は変更なし）。
+
+---
+
+## fix/issue-305: next 16.5 へ更新後、staging のフロントエンドが全ページ 500 になる
+
+**症状:** `next` 16.5.0 への更新（#297）を staging にマージした後、フロントエンドの全ページが 500 を返す。ログには `Error: Dynamic require of "/.next/server/functions-config-manifest.json" is not supported at NextNodeServer.getMiddlewareConfig` が出力される。
+
+**原因:** `@opennextjs/cloudflare` 1.20.18 が Next.js 16.5 に未対応だった（opennextjs/opennextjs-cloudflare#1530）。
+
+**修正内容:**
+
+- `frontend/package.json`: `@opennextjs/cloudflare` を `^1.20.20` に更新（`@opennextjs/aws` も 4.2.0 → 4.2.2）。

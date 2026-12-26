@@ -13,6 +13,7 @@
   - `m20260328_022428_add_icon_url_to_channels.rs`
   - `m20260926_134141_add_unique_index_to_users_name.rs`
   - `m20261023_094647_widen_primary_keys_to_bigint.rs`
+  - `m20261123_000000_restore_spotify_backfilled_diff_status.rs`
 - `src/models/_entities/` 配下の SeaORM エンティティ（`sea-orm-codegen` 生成物・手動編集禁止）
 - `src/models/` 配下のビジネスロジック層（Enum 定数・スコープ・ファインダ）
 
@@ -152,10 +153,10 @@ YouTube 動画・ライブ配信情報。
 | 10 | fetched | 動画情報取得済み（`STATUS_FETCHED`） |
 | 11 | comments_disabled | コメント無効のためセトリ処理をスキップ（`STATUS_COMMENTS_DISABLED`） |
 | 20 | song_items_created | セトリ作成済み |
-| 25 | fetched_history | 履歴からの author 補完済み |
-| 30 | spotify_fetched | Spotify 検索実施（ヒットなし） |
-| 35 | spotify_completed | Spotify で author 補完 |
-| 40 | completed | 処理完了 |
+| 25 | fetched_history | 履歴からの author 補完済み（Spotify 検索が 1 件でも失敗した動画はこの値のまま残り、次回の定期実行で再試行される） |
+| 30 | spotify_fetched | 定数 `STATUS_SPOTIFY_FETCHED` のみ定義（現行の処理では未使用） |
+| 35 | spotify_completed | 定数 `STATUS_SPOTIFY_COMPLETED` のみ定義（現行の処理では未使用） |
+| 40 | completed | 処理完了（Spotify 補完がエラーなく終わった場合のみ） |
 
 **インデックス**:
 - `video_id` (unique)
@@ -252,6 +253,8 @@ YouTube 動画のコメント（セトリ情報源）。
 | 0 | pending | 承認待ち |
 | 10 | approved | 承認済み（`song_item.latest_diff_id` を更新） |
 | 20 | rejected | 却下 |
+
+> 以前の Spotify 補完処理は動画用のステータス値 30 / 35 を誤って `song_diffs.status` に保存していた。現在は保存せず、既存データは `m20261123_000000_restore_spotify_backfilled_diff_status` で `status IN (30, 35)` の行を `10`（approved）に戻す（補完対象は曲の最新 diff のみで、最新 diff になるのは承認済みのものだけのため。`down` は何もしない）。詳細は `fix_spec.md` の `fix/issue-255` 参照。
 
 **Enum `kind`**（`src/models/song_diffs.rs`）:
 
